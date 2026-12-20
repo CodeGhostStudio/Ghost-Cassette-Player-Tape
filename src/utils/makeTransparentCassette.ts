@@ -14,16 +14,22 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
+export interface TransparentCassetteLayers {
+  baseUrl: string;
+  edgeUrl: string;
+  shellMaskUrl: string;
+}
+
 /**
- * Converts a studio-lit clear cassette PNG (which has an opaque light-gray
- * backdrop baked inside the clear plastic shell) into a genuinely see-through
- * transparent acrylic image while preserving molded edges, screws, magnetic
- * tape spools, and frosted white spinning hubs.
+ * Splits a studio-lit clear cassette PNG into:
+ * - baseUrl: genuinely see-through acrylic shell with preserved tape, screws, and frosted hubs
+ * - edgeUrl: isolated molded plastic edge/rib highlights so thickness and tint scale smoothly at 60fps
+ * - shellMaskUrl: clean silhouette mask of the cassette body (holes stay transparent)
  */
-export function buildTransparentCassetteUrl(
+export function buildTransparentCassetteLayers(
   src: string,
   alignment: ReelAlignment
-): Promise<string> {
+): Promise<TransparentCassetteLayers> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
@@ -34,17 +40,17 @@ export function buildTransparentCassetteUrl(
         const w = Math.round(img.naturalWidth * scale);
         const h = Math.round(img.naturalHeight * scale);
 
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) {
-          resolve(src);
+        const srcCanvas = document.createElement('canvas');
+        srcCanvas.width = w;
+        srcCanvas.height = h;
+        const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+        if (!srcCtx) {
+          resolve({ baseUrl: src, edgeUrl: src, shellMaskUrl: src });
           return;
         }
 
-        ctx.drawImage(img, 0, 0, w, h);
-        const imageData = ctx.getImageData(0, 0, w, h);
+        srcCtx.drawImage(img, 0, 0, w, h);
+        const imageData = srcCtx.getImageData(0, 0, w, h);
         const d = imageData.data;
         const count = w * h;
 
@@ -61,7 +67,9 @@ export function buildTransparentCassetteUrl(
         const rCy = (alignment.rightY / 100) * h;
         const rR = (alignment.rightRadius / 100) * w;
 
-        const out = new Uint8ClampedArray(d.length);
+        const baseOut = new Uint8ClampedArray(d.length);
+        const edgeOut = new Uint8ClampedArray(d.length);
+        const maskOut = new Uint8ClampedArray(d.length);
 
         for (let y = 0; y < h; y++) {
           const ym = y > 1 ? y - 2 : 0;
@@ -76,7 +84,6 @@ export function buildTransparentCassetteUrl(
             const origA = d[p + 3] / 255;
 
             if (origA < 0.02) {
-              out[p + 3] = 0;
               continue;
             }
 
@@ -93,69 +100,87 @@ export function buildTransparentCassetteUrl(
             const xp = x < w - 2 ? x + 2 : w - 1;
             const gx = Math.abs(lum[row + xp] - lum[row + xm]);
             const gy = Math.abs(lum[rowP + x] - lum[rowM + x]);
-            const edge = Math.min(1, Math.sqrt(gx * gx + gy * gy) * 1.4);
+            const edge = Math.min(1, Math.sqrt(gx * gx + gy * gy) * 1.45);
+
+            maskOut[p] = 255;
+            maskOut[p + 1] = 255;
+            maskOut[p + 2] = 255;
+            maskOut[p + 3] = Math.round(origA * 255);
 
             const inLeftHub = Math.hypot(x - lCx, y - lCy) <= lR + 1.5;
             const inRightHub = Math.hypot(x - rCx, y - rCy) <= rR + 1.5;
             const inHub = inLeftHub || inRightHub;
 
             if (inHub) {
-              // Frosted translucent white hub with preserved tooth/groove shading
-              const hubAlpha = clamp((0.36 + edge * 0.45 + (l > 0.72 ? 0.14 : 0)) * origA, 0, 0.78);
-              out[p] = clamp(d[p] * 1.12, 0, 255);
-              out[p + 1] = clamp(d[p + 1] * 1.12, 0, 255);
-              out[p + 2] = clamp(d[p + 2] * 1.14, 0, 255);
-              out[p + 3] = Math.round(hubAlpha * 255);
+              const hubAlpha = clamp((0.36 + edge * 0.45 + (l > 0.72 ? 0.14 : 0)) * origA, 0, 0.8);
+              baseOut[p] = clamp(d[p] * 1.12, 0, 255);
+              baseOut[p + 1] = clamp(d[p + 1] * 1.12, 0, 255);
+              baseOut[p + 2] = clamp(d[p + 2] * 1.14, 0, 255);
+              baseOut[p + 3] = Math.round(hubAlpha * 255);
+
+              const hubEdge = clamp((smoothstep(0.04, 0.24, edge) * 0.75 + smoothstep(0.76, 0.92, l) * 0.35) * origA, 0, 0.95);
+              edgeOut[p] = 255;
+              edgeOut[p + 1] = 255;
+              edgeOut[p + 2] = 255;
+              edgeOut[p + 3] = Math.round(hubEdge * 255);
               continue;
             }
 
-            // Detect dark magnetic tape / shadows / metallic warm screws
             const darkWeight = smoothstep(0.56, 0.24, l);
             const warmWeight = smoothstep(0.035, 0.11, warmth) * smoothstep(0.88, 0.35, l);
             const solidWeight = clamp(Math.max(darkWeight, warmWeight, sat * 3.0), 0, 1);
 
+            const edgeGlow = smoothstep(0.03, 0.21, edge);
+            const specGlow = smoothstep(0.82, 0.94, l);
+            const shellEdgeAlpha = clamp((edgeGlow * 0.78 + specGlow * 0.42 + 0.03) * origA, 0, 0.95);
+
+            edgeOut[p] = 255;
+            edgeOut[p + 1] = 255;
+            edgeOut[p + 2] = 255;
+            edgeOut[p + 3] = Math.round(shellEdgeAlpha * 255);
+
             if (solidWeight > 0.08) {
-              // Lift very dark tape slightly so wound layers remain visible on black,
-              // while keeping the whole tape visibly translucent.
-              const boost = 1 + darkWeight * 0.55;
-              const solidAlpha = (0.14 + solidWeight * 0.54 + edge * 0.24) * origA;
-              const shellAlpha = (0.04 + smoothstep(0.035, 0.24, edge) * 0.58) * origA;
-              const alpha = clamp(Math.max(solidAlpha, shellAlpha), 0, 0.78);
+              const boost = 1 + darkWeight * 0.52;
+              const solidAlpha = (0.16 + solidWeight * 0.54 + edge * 0.22) * origA;
+              const shellAlpha = (0.04 + edgeGlow * 0.58) * origA;
+              const alpha = clamp(Math.max(solidAlpha, shellAlpha), 0, 0.8);
 
-              out[p] = clamp(d[p] * boost, 0, 255);
-              out[p + 1] = clamp(d[p + 1] * boost, 0, 255);
-              out[p + 2] = clamp(d[p + 2] * boost, 0, 255);
-              out[p + 3] = Math.round(alpha * 255);
+              baseOut[p] = clamp(d[p] * boost, 0, 255);
+              baseOut[p + 1] = clamp(d[p + 1] * boost, 0, 255);
+              baseOut[p + 2] = clamp(d[p + 2] * boost, 0, 255);
+              baseOut[p + 3] = Math.round(alpha * 255);
             } else {
-              // Clear acrylic shell interior: strip flat opaque gray so it is see-through,
-              // keeping molded plastic ribs, bevels, and highlights as crisp translucent glass.
-              const edgeGlow = smoothstep(0.032, 0.22, edge);
-              const specGlow = smoothstep(0.83, 0.94, l);
               const glassAlpha = clamp((0.035 + edgeGlow * 0.58 + specGlow * 0.22) * origA, 0, 0.72);
-
-              out[p] = Math.round(218 + edgeGlow * 32 + specGlow * 5);
-              out[p + 1] = Math.round(224 + edgeGlow * 28 + specGlow * 3);
-              out[p + 2] = Math.round(234 + edgeGlow * 21);
-              out[p + 3] = Math.round(glassAlpha * 255);
+              baseOut[p] = Math.round(218 + edgeGlow * 32 + specGlow * 5);
+              baseOut[p + 1] = Math.round(224 + edgeGlow * 28 + specGlow * 3);
+              baseOut[p + 2] = Math.round(234 + edgeGlow * 21);
+              baseOut[p + 3] = Math.round(glassAlpha * 255);
             }
           }
         }
 
-        const outData = new ImageData(out, w, h);
-        ctx.putImageData(outData, 0, 0);
+        const toBlobUrl = (arr: Uint8ClampedArray<ArrayBuffer>): Promise<string> =>
+          new Promise((res) => {
+            const c = document.createElement('canvas');
+            c.width = w;
+            c.height = h;
+            const cx = c.getContext('2d');
+            if (!cx) {
+              res(src);
+              return;
+            }
+            cx.putImageData(new ImageData(arr, w, h), 0, 0);
+            c.toBlob((blob) => res(blob ? URL.createObjectURL(blob) : src), 'image/png');
+          });
 
-        canvas.toBlob((blob) => {
-          if (blob) {
-            resolve(URL.createObjectURL(blob));
-          } else {
-            resolve(src);
-          }
-        }, 'image/png');
+        Promise.all([toBlobUrl(baseOut), toBlobUrl(edgeOut), toBlobUrl(maskOut)])
+          .then(([baseUrl, edgeUrl, shellMaskUrl]) => resolve({ baseUrl, edgeUrl, shellMaskUrl }))
+          .catch(reject);
       } catch (err) {
         reject(err);
       }
     };
-    img.onerror = () => resolve(src);
+    img.onerror = () => resolve({ baseUrl: src, edgeUrl: src, shellMaskUrl: src });
     img.src = src;
   });
 }
