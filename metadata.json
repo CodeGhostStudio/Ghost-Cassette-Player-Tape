@@ -1,0 +1,6 @@
+{
+  "name": "Retro Cassette Player 3D",
+  "description": "Interactive 3D cassette player with spinning reels, real-time audio playback, visualizer, and customizable faceplates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
